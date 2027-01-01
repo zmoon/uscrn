@@ -388,13 +388,18 @@ def test_auto_title_bad_input():
 
 def test_df_parquet_roundtrip(tmp_path):
     import fastparquet
+    import pyarrow
 
     df = get_data(2019, which="daily", n_jobs=N, cat=True)
     assert df.attrs != {}
 
-    # Write with both engines
+    # Write with both engines (and explicit data page versions for pyarrow)
     p_pa = tmp_path / "test_pa.parquet"
     df.to_parquet(p_pa, index=False, engine="pyarrow")
+    p_pa_v1 = tmp_path / "test_pa_v1.parquet"
+    df.to_parquet(p_pa_v1, index=False, engine="pyarrow", data_page_version="1.0")
+    p_pa_v2 = tmp_path / "test_pa_v2.parquet"
+    df.to_parquet(p_pa_v2, index=False, engine="pyarrow", data_page_version="2.0")
     p_fp = tmp_path / "test_fp.parquet"
     df.to_parquet(p_fp, index=False, engine="fastparquet")
 
@@ -402,11 +407,19 @@ def test_df_parquet_roundtrip(tmp_path):
     cases = {
         "pa-pa": pd.read_parquet(p_pa, engine="pyarrow"),
         "pa-fp": pd.read_parquet(p_pa, engine="fastparquet"),
+        "pa-v1-pa": pd.read_parquet(p_pa_v1, engine="pyarrow"),
+        "pa-v1-fp": pd.read_parquet(p_pa_v1, engine="fastparquet"),
+        "pa-v2-pa": pd.read_parquet(p_pa_v2, engine="pyarrow"),
+        "pa-v2-fp": pd.read_parquet(p_pa_v2, engine="fastparquet"),
         "fp-pa": pd.read_parquet(p_fp, engine="pyarrow"),
         "fp-fp": pd.read_parquet(p_fp, engine="fastparquet"),
     }
 
-    # For all cases, the data should be the same
+    pa_default_v2 = Version(pyarrow.__version__) >= Version("27")
+    cat_cols = list(df.select_dtypes("category").columns)
+    assert cat_cols == ["sur_temp_daily_type"]
+
+    # For all cases, the data should be the same (except known engine interop issues)
     for case, df_ in cases.items():
         assert df_.index.equals(df.index), f"index same for {case}"
         assert df_.columns.equals(df.columns), f"columns same for {case}"
@@ -418,6 +431,16 @@ def test_df_parquet_roundtrip(tmp_path):
             assert not isinstance(
                 df_.sur_temp_daily_type.dtype, pd.CategoricalDtype
             ), f"cat dtype not rt for {case}"
+        elif case == "pa-v2-fp" or (case == "pa-fp" and pa_default_v2):
+            # fastparquet corrupts dictionary-encoded categoricals in DataPageV2
+            # (PyArrow 27.0+ writes V2 data pages by default)
+            assert not df_.equals(df), f"equals fails for {case}"
+            assert df_.drop(columns=cat_cols).equals(
+                df.drop(columns=cat_cols)
+            ), f"non-cat data same for {case}"
+            assert isinstance(
+                df_.sur_temp_daily_type.dtype, pd.CategoricalDtype
+            ), f"cat dtype rt for {case}"
         else:
             assert df_.equals(df), f"data same for {case}"
             assert isinstance(
@@ -429,7 +452,7 @@ def test_df_parquet_roundtrip(tmp_path):
             assert df_.attrs == {}, f"no preservation before pandas 2.1, case {case}"
     else:  # pandas 2.1+
         for case, df_ in cases.items():
-            if case == "pa-pa":
+            if case.startswith("pa") and case.endswith("-pa"):
                 assert df.attrs == df_.attrs, f"attrs roundtrip for {case}"
             else:  # fastparquet involved
                 if Version(fastparquet.__version__) < Version("2024.2.0"):
